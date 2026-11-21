@@ -1,0 +1,127 @@
+mod apple_time;
+mod process_ancestry;
+mod send;
+mod store;
+mod tools;
+mod typedstream;
+
+use std::io::{BufRead, Write};
+
+use serde_json::{json, Map, Value};
+
+const SERVER_NAME: &str = "imessage-mcp";
+const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+const SUPPORTED_PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+const PARSE_ERROR: i64 = -32700;
+const ICON_SVG: &str = include_str!("../assets/icon.svg");
+const INSTRUCTIONS: &str = "Read and send Apple Messages on this Mac. Find a chat with list_chats or search_messages, read it with get_history, \
+and send with send_message (iMessage only, never SMS). get_new_messages polls for arrivals by cursor. \
+Reading needs Full Disk Access for the app that launched this server; sending needs its Automation permission for Messages.";
+
+fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("--version" | "-V") => println!("{SERVER_NAME} {SERVER_VERSION}"),
+        Some("--help" | "-h") => println!("{SERVER_NAME} {SERVER_VERSION}\nMCP server for Apple Messages. Speaks MCP over stdio; takes no arguments.\n\n{INSTRUCTIONS}"),
+        Some(unknown) => {
+            eprintln!("Unknown argument {unknown}; {SERVER_NAME} speaks MCP over stdio and takes no arguments.");
+            std::process::exit(2);
+        }
+        None => serve_stdio(),
+    }
+}
+
+fn serve_stdio() {
+    let mut stdout = std::io::stdout().lock();
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let response = match serde_json::from_str::<Value>(&line) {
+            Ok(request) => handle(&request),
+            Err(error) => Some(failure(Value::Null, PARSE_ERROR, &format!("Invalid JSON: {error}"))),
+        };
+        if let Some(response) = response {
+            if writeln!(stdout, "{response}").and_then(|()| stdout.flush()).is_err() {
+                break;
+            }
+        }
+    }
+}
+
+/// Returns None for notifications, which get no reply.
+fn handle(request: &Value) -> Option<Value> {
+    let id = request.get("id")?.clone();
+    let method = request["method"].as_str().unwrap_or_default();
+    let result = match method {
+        "initialize" => Ok(json!({
+            "protocolVersion": negotiated_protocol_version(&request["params"]["protocolVersion"]),
+            "capabilities": { "tools": {} },
+            "serverInfo": {
+                "name": SERVER_NAME,
+                "title": "Apple Messages",
+                "version": SERVER_VERSION,
+                "icons": [{ "src": icon_data_uri(), "mimeType": "image/svg+xml", "sizes": ["any"] }],
+            },
+            "instructions": INSTRUCTIONS,
+        })),
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({ "tools": tools::definitions() })),
+        "tools/call" => call_tool(&request["params"]),
+        _ => Err((METHOD_NOT_FOUND, format!("Method not found: {method}"))),
+    };
+    Some(match result {
+        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        Err((code, message)) => failure(id, code, &message),
+    })
+}
+
+fn icon_data_uri() -> String {
+    format!("data:image/svg+xml;base64,{}", base64(ICON_SVG.as_bytes()))
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let group = chunk.iter().enumerate().fold(0u32, |group, (index, byte)| group | (*byte as u32) << (16 - 8 * index));
+        for position in 0..4 {
+            let is_padding = position > chunk.len();
+            encoded.push(if is_padding { '=' } else { ALPHABET[(group >> (18 - 6 * position) & 63) as usize] as char });
+        }
+    }
+    encoded
+}
+
+fn negotiated_protocol_version(requested: &Value) -> &'static str {
+    SUPPORTED_PROTOCOL_VERSIONS.into_iter().find(|version| requested.as_str() == Some(version)).unwrap_or(SUPPORTED_PROTOCOL_VERSIONS[0])
+}
+
+fn call_tool(params: &Value) -> Result<Value, (i64, String)> {
+    let name = params["name"].as_str().ok_or((INVALID_PARAMS, "tools/call needs a tool name.".to_string()))?;
+    let no_arguments = Map::new();
+    let arguments = params["arguments"].as_object().unwrap_or(&no_arguments);
+    Ok(match tools::call(name, arguments) {
+        Ok(structured) => json!({ "content": [{ "type": "text", "text": structured.to_string() }], "structuredContent": structured, "isError": false }),
+        Err(message) => json!({ "content": [{ "type": "text", "text": message }], "isError": true }),
+    })
+}
+
+fn failure(id: Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_pads_like_rfc_4648() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+}
