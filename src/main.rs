@@ -16,6 +16,7 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 const PARSE_ERROR: i64 = -32700;
 const ICON_SVG: &str = include_str!("../assets/icon.svg");
+const DARK_ICON_SVG: &str = include_str!("../assets/icon-dark.svg");
 const INSTRUCTIONS: &str = "Read and send Apple Messages on this Mac. Find a chat with list_chats or search_messages, read it with get_history, \
 and send with send_message (iMessage only, never SMS). get_new_messages polls for arrivals by cursor. \
 Reading needs Full Disk Access for the app that launched this server; sending needs its Automation permission for Messages.";
@@ -63,7 +64,10 @@ fn handle(request: &Value) -> Option<Value> {
                 "name": SERVER_NAME,
                 "title": "Apple Messages",
                 "version": SERVER_VERSION,
-                "icons": [{ "src": icon_data_uri(), "mimeType": "image/svg+xml", "sizes": ["any"] }],
+                "icons": [
+                    { "src": svg_data_uri(ICON_SVG), "mimeType": "image/svg+xml", "sizes": ["any"], "theme": "light" },
+                    { "src": svg_data_uri(DARK_ICON_SVG), "mimeType": "image/svg+xml", "sizes": ["any"], "theme": "dark" },
+                ],
             },
             "instructions": INSTRUCTIONS,
         })),
@@ -78,8 +82,8 @@ fn handle(request: &Value) -> Option<Value> {
     })
 }
 
-fn icon_data_uri() -> String {
-    format!("data:image/svg+xml;base64,{}", base64(ICON_SVG.as_bytes()))
+fn svg_data_uri(svg: &str) -> String {
+    format!("data:image/svg+xml;base64,{}", base64(svg.as_bytes()))
 }
 
 fn base64(bytes: &[u8]) -> String {
