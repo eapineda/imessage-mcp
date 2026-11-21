@@ -1,21 +1,19 @@
 import { accountRouter, array, boolean, defineApp, json, mutation, number, object, query, router, string, userInterval, type MutationContext, type QueryContext } from "apps";
 import { darkIconDataUri, iconDataUri } from "./icon.js";
-import { provider } from "./provider.js";
+import { provider, serverUrl } from "./provider.js";
 
 const requirements = { user: { accounts: { service: provider.many() } } };
 type Context = QueryContext<typeof requirements>;
 type WriteContext = MutationContext<typeof requirements>;
-type BridgeAccount = Context["user"]["accounts"]["service"][number];
-type BridgeContext = Pick<Context, "fetch" | "signal">;
+type ServerAccount = Context["user"]["accounts"]["service"][number];
+type ServerContext = Pick<Context, "fetch" | "signal">;
 
-// The local MCP bridge starts the imessage-mcp binary (https://github.com/santissimoo/imessage-mcp) for each request.
-const bridgeUrl = "http://127.0.0.1:4320/apple-messages/mcp";
 const requestTimeoutMs = 90_000;
 const boundedSignal = (signal: AbortSignal | undefined) => AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(requestTimeoutMs)]);
 
 type ToolResult = { isError?: boolean; structuredContent?: unknown; content?: { type: string; text?: string }[] };
 
-// The bridge answers a POST with either JSON or a one-event SSE stream.
+// Streamable HTTP answers a POST with either JSON or a one-event SSE stream.
 function parseRpcResponse(contentType: string, body: string) {
   if (!contentType.includes("text/event-stream")) return JSON.parse(body) as { result?: ToolResult; error?: { message?: string } };
   const data = body
@@ -26,22 +24,27 @@ function parseRpcResponse(contentType: string, body: string) {
   return JSON.parse(data) as { result?: ToolResult; error?: { message?: string } };
 }
 
-async function callMessages(ctx: BridgeContext, account: BridgeAccount, tool: string, input: Record<string, unknown>) {
+async function callMessages(ctx: ServerContext, account: ServerAccount, tool: string, input: Record<string, unknown>) {
   const defined = Object.fromEntries(Object.entries(input).filter(([, value]) => value !== undefined));
-  const response = await ctx.fetch(bridgeUrl, {
-    method: "POST",
-    signal: boundedSignal(ctx.signal),
-    headers: {
-      authorization: `Bearer ${account.fields.token}`,
-      "content-type": "application/json",
-      accept: "application/json, text/event-stream",
-    },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: tool, arguments: defined } }),
-  });
-  if (response.status === 401) throw new Error("The local MCP bridge refused this account's key.");
-  if (!response.ok) throw new Error(`The local MCP bridge answered ${response.status}; it may not be running.`);
+  const response = await ctx
+    .fetch(serverUrl, {
+      method: "POST",
+      signal: boundedSignal(ctx.signal),
+      headers: {
+        authorization: `Bearer ${account.fields.token}`,
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: tool, arguments: defined } }),
+    })
+    .catch((error: unknown) => {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(`imessage-mcp is not reachable at ${serverUrl} (${reason}). Run \`imessage-mcp install\` on this Mac.`);
+    });
+  if (response.status === 401) throw new Error("imessage-mcp refused this account's token. Reconnect the account with the contents of ~/Library/Application Support/imessage-mcp/token.");
+  if (!response.ok) throw new Error(`imessage-mcp answered ${response.status}.`);
   const rpc = parseRpcResponse(response.headers.get("content-type") ?? "", await response.text());
-  if (rpc.error) throw new Error(rpc.error.message ?? "The local MCP bridge failed.");
+  if (rpc.error) throw new Error(rpc.error.message ?? "imessage-mcp failed.");
   const text = rpc.result?.content?.find((part) => part.type === "text")?.text ?? "";
   if (rpc.result?.isError) throw new Error(text || `${tool} failed.`);
   return (rpc.result?.structuredContent ?? JSON.parse(text)) as Record<string, unknown>;
@@ -85,7 +88,7 @@ const Message = object({
 type MessageRow = { id: number; sender: string; is_from_me: boolean; text: string; attachments_count: number };
 const Messages = object({ messages: array(Message) });
 
-const messageQueries = (account: BridgeAccount) =>
+const messageQueries = (account: ServerAccount) =>
   router({
     list_chats: query(
       {
@@ -137,7 +140,7 @@ const messageQueries = (account: BridgeAccount) =>
     ),
   });
 
-const messageMutations = (account: BridgeAccount) =>
+const messageMutations = (account: ServerAccount) =>
   router({
     send_message: mutation(
       {
@@ -282,7 +285,7 @@ const listWatches = query(
       .map(toWatchSummary),
 );
 
-async function postWake(ctx: BridgeContext, webhookUrl: string, payload: WakePayload) {
+async function postWake(ctx: ServerContext, webhookUrl: string, payload: WakePayload) {
   try {
     const response = await ctx.fetch(webhookUrl, {
       method: "POST",
@@ -301,7 +304,7 @@ const describeMessage = (message: MessageRow) => {
   return `${message.sender || "unknown"}: ${message.text}${attachments}`;
 };
 
-async function pollWatch(ctx: WriteContext, account: BridgeAccount, watch: Watch): Promise<"idle" | "delivered" | "ended"> {
+async function pollWatch(ctx: WriteContext, account: ServerAccount, watch: Watch): Promise<"idle" | "delivered" | "ended"> {
   const key = [watch.chat_id, watch.t3_thread] as const;
   const page = await callMessages(ctx, account, "get_new_messages", { after_rowid: watch.last_seen_rowid, chat_id: watch.chat_id, limit: maxMessagesPerPoll });
   const newer = page.messages as MessageRow[];
@@ -365,7 +368,7 @@ const pollWatches = mutation(
 const watchHealth = query(
   {
     description:
-      "Whether Messages watches can poll: the bridge account is linked, the local bridge can read the Messages database (databaseError carries the macOS permission message when it cannot), and how many watches are active or failing. Never returns webhook URLs.",
+      "Whether Messages watches can poll: the account is linked, imessage-mcp can read the Messages database (databaseError carries the macOS permission message when it cannot), and how many watches are active or failing. Never returns webhook URLs.",
     input: object({}),
     output: object({ accountLinked: boolean(), databaseReadable: boolean(), databaseError: json(), activeWatches: number(), failingWatches: number() }),
   },
@@ -374,7 +377,7 @@ const watchHealth = query(
     const databaseError = account
       ? await callMessages(ctx, account, "get_new_messages", {}).then(
           () => null,
-          (error: unknown) => (error instanceof Error ? error.message : "The local MCP bridge failed."),
+          (error: unknown) => (error instanceof Error ? error.message : "imessage-mcp failed."),
         )
       : "No Apple Messages account is linked to this app.";
     const { active, failing } = ctx.sql

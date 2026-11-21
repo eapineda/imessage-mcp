@@ -45,9 +45,9 @@ URL. Subagents never watch.
 
 ## Failures
 
-A read that fails with "macOS denied access" means the process that runs the
-local bridge lacks Full Disk Access; the error names it. A send that fails with
+A read that fails with "macOS denied access" means the imessage-mcp binary lacks
+Full Disk Access; the error names the path to add. A send that fails with
 AppleScript error -1743 means it lacks Automation permission for Messages. Report
 either to the user as is: never change OS permissions, mark a conversation read,
-react, edit or delete. `watchHealth` checks the bridge and database access.
+react, edit or delete. `watchHealth` checks that imessage-mcp answers and can read the database.
 An empty search is not a failure.
