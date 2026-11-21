@@ -1,4 +1,6 @@
 mod apple_time;
+mod http;
+mod launch_agent;
 mod process_ancestry;
 mod send;
 mod store;
@@ -14,22 +16,50 @@ const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SUPPORTED_PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
-const PARSE_ERROR: i64 = -32700;
+pub const PARSE_ERROR: i64 = -32700;
 const ICON_SVG: &str = include_str!("../assets/icon.svg");
 const DARK_ICON_SVG: &str = include_str!("../assets/icon-dark.svg");
 const INSTRUCTIONS: &str = "Read and send Apple Messages on this Mac. Find a chat with list_chats or search_messages, read it with get_history, \
 and send with send_message (iMessage only, never SMS). get_new_messages polls for arrivals by cursor. \
-Reading needs Full Disk Access for the app that launched this server; sending needs its Automation permission for Messages.";
+Reading needs Full Disk Access and sending needs Automation permission for Messages: for this binary when `imessage-mcp install` runs it, \
+otherwise for the app that launched it.";
+const USAGE: &str = "Usage:
+  imessage-mcp                      Speak MCP over stdio
+  imessage-mcp install [--port N]   Run the HTTP server at login (a per-user LaunchAgent) and start it now
+  imessage-mcp uninstall            Stop the HTTP server and remove its LaunchAgent and token
+  imessage-mcp serve [--port N]     Speak MCP over HTTP on 127.0.0.1 (what the LaunchAgent runs)";
 
 fn main() {
-    match std::env::args().nth(1).as_deref() {
-        Some("--version" | "-V") => println!("{SERVER_NAME} {SERVER_VERSION}"),
-        Some("--help" | "-h") => println!("{SERVER_NAME} {SERVER_VERSION}\nMCP server for Apple Messages. Speaks MCP over stdio; takes no arguments.\n\n{INSTRUCTIONS}"),
-        Some(unknown) => {
-            eprintln!("Unknown argument {unknown}; {SERVER_NAME} speaks MCP over stdio and takes no arguments.");
-            std::process::exit(2);
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let outcome = match arguments.first().map(String::as_str) {
+        None => {
+            serve_stdio();
+            Ok(())
         }
-        None => serve_stdio(),
+        Some("--version" | "-V") => {
+            println!("{SERVER_NAME} {SERVER_VERSION}");
+            Ok(())
+        }
+        Some("--help" | "-h") => {
+            println!("{SERVER_NAME} {SERVER_VERSION}\nMCP server for Apple Messages.\n\n{USAGE}\n\n{INSTRUCTIONS}");
+            Ok(())
+        }
+        Some("serve") => port_option(&arguments[1..]).and_then(http::serve),
+        Some("install") => port_option(&arguments[1..]).and_then(launch_agent::install),
+        Some("uninstall") if arguments.len() == 1 => launch_agent::uninstall(),
+        Some(unknown) => Err(format!("Unknown argument {unknown}.\n\n{USAGE}")),
+    };
+    if let Err(message) = outcome {
+        eprintln!("{message}");
+        std::process::exit(2);
+    }
+}
+
+fn port_option(options: &[String]) -> Result<u16, String> {
+    match options {
+        [] => Ok(http::DEFAULT_PORT),
+        [flag, port] if flag == "--port" => port.parse().map_err(|_| format!("--port needs a number from 0 to 65535, got {port}.")),
+        _ => Err(format!("Unexpected arguments.\n\n{USAGE}")),
     }
 }
 
@@ -53,7 +83,7 @@ fn serve_stdio() {
 }
 
 /// Returns None for notifications, which get no reply.
-fn handle(request: &Value) -> Option<Value> {
+pub fn handle(request: &Value) -> Option<Value> {
     let id = request.get("id")?.clone();
     let method = request["method"].as_str().unwrap_or_default();
     let result = match method {
@@ -113,13 +143,22 @@ fn call_tool(params: &Value) -> Result<Value, (i64, String)> {
     })
 }
 
-fn failure(id: Value, code: i64, message: &str) -> Value {
+pub fn failure(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn port_option_defaults_and_parses() {
+        let options = |values: &[&str]| values.iter().map(|value| value.to_string()).collect::<Vec<_>>();
+        assert_eq!(port_option(&[]), Ok(http::DEFAULT_PORT));
+        assert_eq!(port_option(&options(&["--port", "0"])), Ok(0));
+        assert!(port_option(&options(&["--port", "70000"])).is_err());
+        assert!(port_option(&options(&["--verbose"])).is_err());
+    }
 
     #[test]
     fn base64_pads_like_rfc_4648() {

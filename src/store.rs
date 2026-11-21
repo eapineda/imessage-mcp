@@ -403,11 +403,14 @@ fn explain_open_failure(path: &Path, detail: &str) -> String {
     if !denied {
         return format!("Cannot read the Messages database at {}: {detail}", path.display());
     }
+    let launchers = crate::process_ancestry::launcher_chain();
+    let grant_target = match (launchers.is_empty(), std::env::current_exe()) {
+        (true, Ok(binary)) => format!("this binary: add {} there, then run `imessage-mcp install` again to restart it", binary.display()),
+        _ => format!("the app that launched imessage-mcp ({}): enable it there, then restart it", launchers.join(" < ")),
+    };
     format!(
-        "macOS denied access to {} ({detail}). Reading Messages needs Full Disk Access for the app that launched imessage-mcp. \
-         Open System Settings > Privacy & Security > Full Disk Access, enable it for that app, then restart it. \
-         This process was launched by: {}.",
-        path.display(),
-        crate::process_ancestry::launcher_chain()
+        "macOS denied access to {} ({detail}). Reading Messages needs Full Disk Access \
+         (System Settings > Privacy & Security > Full Disk Access) for {grant_target}.",
+        path.display()
     )
 }

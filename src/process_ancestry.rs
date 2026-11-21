@@ -3,7 +3,8 @@ use std::process::Command;
 const MAX_ANCESTORS: usize = 8;
 
 /// Names of this process's ancestors, nearest first, so a permission error can say which app needs the grant.
-pub fn launcher_chain() -> String {
+/// Empty when launchd started this process, which makes this binary the one macOS grants access to.
+pub fn launcher_chain() -> Vec<String> {
     let mut names = Vec::new();
     let mut pid = std::os::unix::process::parent_id();
     while pid > 1 && names.len() < MAX_ANCESTORS {
@@ -11,7 +12,7 @@ pub fn launcher_chain() -> String {
         names.push(name);
         pid = parent;
     }
-    if names.is_empty() { "an unknown launcher".to_string() } else { names.join(" < ") }
+    names
 }
 
 fn parent_and_name(pid: u32) -> Option<(u32, String)> {
